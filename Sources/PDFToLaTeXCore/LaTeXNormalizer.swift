@@ -4,6 +4,11 @@ import PDFKit
 // MARK: - Report & Model Types
 
 /// 專案層級清理結果報告。
+///
+/// `Equatable` 是自動合成的，所以 `figureWidthResolutions`、`unreadableResponseFiles`、
+/// `pageCounterNotes`（PsychQuant/macdoc#9、#10 新增）、`chapterOpening`（#210 新增）與 `splitListNotes`
+/// （#215 新增）也參與比較：拿一份用預設值建構的報告去和 `normalizeProject` 的結果比較，只要有頁碼、圖片、
+/// openany 或列表修正紀錄就會不相等。
 public struct NormalizeProjectReport: Sendable, Equatable {
     public let mainFileChanged: Bool
     public let preambleFileChanged: Bool
@@ -15,13 +20,31 @@ public struct NormalizeProjectReport: Sendable, Equatable {
     public let fontPackageFixed: Bool
     public let fontSizeFixed: Bool
     public let marginsFixed: Bool
+    /// 每個 `\includegraphics{figures/...}` 的寬度還原結果（含未改寫的原因）。
+    /// `line` 以步驟 14 的中間原始碼為準；定位請以 `path` + `page` 為主。
+    public let figureWidthResolutions: [FigureWidthResolution]
+    /// 讀不到或無法解碼的 `responses/*.json`（相對於專案目錄）。
+    public let unreadableResponseFiles: [String]
+    /// 頁碼還原的紀錄（插入、舊版 counter 移動、衝突、找不到章名）。
+    /// `line` 以步驟 13 的中間原始碼為準。
+    public let pageCounterNotes: [PageCounterNote]
+    /// 章節從偶數頁開始時的 `openany` 處理結果（PsychQuant/macdoc#210）。
+    public let chapterOpening: ChapterOpeningOutcome
+    /// 跨頁列表修正的紀錄（接回的列表、整份不修正或停止的原因；PsychQuant/macdoc#215）。
+    /// `line` 以步驟 9 的中間原始碼為準。
+    public let splitListNotes: [SplitListNote]
 
     public init(
         mainFileChanged: Bool, preambleFileChanged: Bool,
         preambleURL: URL?, documentClassFixed: Bool,
         mathOperatorsAdded: [String], currencyDollarsEscaped: Int,
         paperSizeFixed: Bool = false, fontPackageFixed: Bool = false,
-        fontSizeFixed: Bool = false, marginsFixed: Bool = false
+        fontSizeFixed: Bool = false, marginsFixed: Bool = false,
+        figureWidthResolutions: [FigureWidthResolution] = [],
+        unreadableResponseFiles: [String] = [],
+        pageCounterNotes: [PageCounterNote] = [],
+        chapterOpening: ChapterOpeningOutcome = .notNeeded,
+        splitListNotes: [SplitListNote] = []
     ) {
         self.mainFileChanged = mainFileChanged
         self.preambleFileChanged = preambleFileChanged
@@ -33,6 +56,44 @@ public struct NormalizeProjectReport: Sendable, Equatable {
         self.fontPackageFixed = fontPackageFixed
         self.fontSizeFixed = fontSizeFixed
         self.marginsFixed = marginsFixed
+        self.figureWidthResolutions = figureWidthResolutions
+        self.unreadableResponseFiles = unreadableResponseFiles
+        self.pageCounterNotes = pageCounterNotes
+        self.chapterOpening = chapterOpening
+        self.splitListNotes = splitListNotes
+    }
+}
+
+/// 跨頁列表修正（`applySplitListFixes`）的一筆紀錄（PsychQuant/macdoc#215）。
+public struct SplitListNote: Sendable, Equatable {
+    /// 紀錄類別（封閉列舉）。
+    public enum Kind: Sendable, Equatable {
+        /// 移除了過早的 `\end{environment}`，列表接到下一頁的 `\item`（需要時在孤立 items 之後補上結尾）。
+        case listRejoined(environment: String)
+        /// 作用中的程式碼裡有無法以 `\begin`／`\end` 建模的列表指令（`\name`）：整份不修正。
+        case unmodelledListCommand(name: String)
+        /// 遇到無法配對的 `\end{…}`（或讀不到環境名稱）：之後的結構無法確定，不再找新的修正。
+        case unmatchedEnvironmentEnd
+    }
+
+    /// 在輸入原始碼中的行號（1 起算）：被移除的 `\end` 那一行、指令所在行、無法配對的 `\end` 所在行。
+    public let line: Int
+    public let kind: Kind
+
+    public init(line: Int, kind: Kind) {
+        self.line = line
+        self.kind = kind
+    }
+}
+
+/// `applySplitListFixes` 的結果。
+public struct SplitListReport: Sendable, Equatable {
+    public let result: String
+    public let notes: [SplitListNote]
+
+    public init(result: String, notes: [SplitListNote]) {
+        self.result = result
+        self.notes = notes
     }
 }
 
@@ -94,68 +155,176 @@ public struct LaTeXNormalizer: Sendable {
         return result
     }
 
-    /// 移除跨頁邊界的重複行。AI 逐頁轉寫時常在頁尾/頁首產生相同內容。
+    /// 移除跨頁邊界的重複行。AI 逐頁轉寫時常把前一頁最後幾行在下一頁開頭又寫一次。
+    ///
+    /// 做法分兩層：先依固定的比對規則排出「刪除計畫」，再由否決條件逐段否決。否決只會減少刪除：被否決的
+    /// 段落留在原位，但在計畫裡仍當作已刪（後面的比對看不到它），所以留下來的行不會讓別的地方多刪。最終
+    /// 刪除的行永遠是計畫的子集（`crossPageDuplicatePlan`；Codex R6 MEDIUM）。
+    ///
+    /// ## 分頁邊界（PsychQuant/macdoc#215）
+    ///
+    /// 只認 `LaTeXSourceScan.markerLines`：整行恰好是 `%% === Page N ===`，且那個 `%` 是註解起點、
+    /// 不在巨集定義內。verbatim 類環境、`\verb`、其他註解中間長得像 marker 的文字不是邊界。
+    ///
+    /// ## 計畫（PsychQuant/macdoc#3）
+    ///
+    /// 每一行屬於以下三類之一（封閉列舉）：
+    /// 1. **阻隔**：碰到 verbatim 的行（`LaTeXSourceScan.lineTouchesVerbatim`：`\begin{verbatim}` 那一行、
+    ///    verbatim 內容、`\end{verbatim}` 那一行、含 `\verb` 的行）。頁尾往前、頁首往後遇到它就停；
+    ///    它不比對、不刪，也不能被跳過（跳過整個 verbatim 區塊去比它後面的正文，會刪掉只是碰巧與
+    ///    頁尾相同的正文）。刪掉其中任何一行都可能讓 verbatim 提早結束或吞掉後文。
+    /// 2. **略過**：去掉頭尾空格、tab 與 CR 後是空的，或以 `%%` 開頭（marker 與轉寫註記）。不比對、
+    ///    不刪，也不打斷比對（夾在重複行之間的空行與註記保留在原位）。
+    /// 3. **可比對**：其他行。
+    ///
+    /// 每個邊界比較前一頁的「頁尾」與下一頁的「頁首」：頁尾是邊界之前、上一個邊界之後最後
+    /// `windowSize` 個可比對行；頁首是邊界之後、下一個邊界之前最前面 `windowSize` 個可比對行（都不含已在
+    /// 計畫中的行）。頁尾的最後 k 行與頁首的前 k 行逐行相同（去掉頭尾空格、tab 與 CR 後比較），而且頁首那
+    /// k 行整段結構配對完整、不含條件式（`LaTeXSourceScan.linesAreSelfBalanced`）時，取最大的 k，把頁首
+    /// 那 k 行排入計畫，再重新比較，直到沒有重疊。只有「連續的一段」重疊才算重複。
+    ///
+    /// ## 否決（封閉列舉，只有這五個；任一成立整段不刪）
+    ///
+    /// 1. **不像正文**：段落裡有一行不符 `LaTeXSourceScan.lineLooksLikeProse`（去掉控制序列、註解與空白後
+    ///    沒有字母或 CJK 字元，或以 `{ [ } ] &`、`\\` 開頭）。
+    /// 2. **分頁在數學模式裡**：邊界那一行的開頭在數學模式中（`LaTeXSourceScan.mathModeAtLineStarts`）。
+    ///    數學配對在整份文件不一致時，無法判斷任何邊界，整份不刪。
+    /// 3. **前面有控制序列在等參數**：頁尾那段之前最後一行有程式碼的行（略過空行、`%%` 行、已實際刪除的行
+    ///    與只有註解的行）以控制序列結尾（`LaTeXSourceScan.lineEndsWithControlSequence`）。
+    /// 4. **段落本身以控制序列結尾**：段落最後一行以控制序列結尾，頁首那段就可能是它的參數。
+    /// 5. **分頁在對齊環境裡**：邊界那一行的開頭在 `LaTeXSourceScan.alignmentEnvironments`（`tabular`、
+    ///    `longtable` 等）裡。儲存格與沒加大括號的參數（`\multicolumn{1}` 之後的 `c`）在行的層次判斷
+    ///    不了（Codex R7）。環境配對在整份文件不一致時，整份不刪。
+    ///
+    /// 為什麼這麼保守：去重是啟發式，AI 在頁尾與頁首重複寫的是正文；文字相同的結構或參數常常是不同的東西 ——
+    /// 巢狀列表的內層與外層結尾都是 `\end{itemize}`、`\frac` 的分子與分母都是 `{1}` 或 `x`、`\ifcase` 的
+    /// 兩個分支分隔都是 `\or`、兩段展示數學的結尾與開頭都是 `$$`（Codex R2～R6 逐一找到的反例）。它們能不能刪
+    /// 取決於巨集的參數與前後文，在行的層次判斷不了，所以不逐案補洞，而是用否決把可刪的範圍收窄到「文字模式
+    /// 裡、前後沒有指令在等參數、像正文而且配對完整」的段落。代價是數學裡、結構行、以 `\\` 結尾的行的
+    /// 真重複會留下（可以編譯，頂多多一行）。巨集不展開：以其他名稱定義、參數很多的指令認不出來。
+    ///
+    /// ## 冪等
+    ///
+    /// 只刪頁首的行，邊界依序處理，每個邊界都排到沒有重疊為止。實際刪除的段落配對完整、在文字模式、以
+    /// 像正文的行組成，刪掉它不改變其他邊界的數學模式與「前一行」的判定（否決 3 本來就略過已刪的行），
+    /// 被否決的段落在第二輪會被同樣排入計畫、同樣否決，所以第二輪不會再刪。
     func removeCrossPageDuplicates(_ source: String, windowSize: Int = 5) -> String {
+        let deleted = Self.crossPageDuplicatePlan(source, windowSize: windowSize).deleted
+        guard !deleted.isEmpty else { return source }
         let lines = source.components(separatedBy: "\n")
-        guard lines.count > windowSize * 2 else { return source }
+        let result = lines.enumerated()
+            .filter { !deleted.contains($0.offset) }
+            .map(\.element)
+            .joined(separator: "\n")
+        // 安全網：刪掉的行都不碰到 verbatim，但刪行仍可能改變後文的判定（例如 `\begin% c` 那一行被刪，
+        // 下一行的 `{verbatim}` 就不再是環境名稱）。verbatim 有任何變化就整份不動。
+        guard LaTeXSourceScan(result).verbatimSegments == LaTeXSourceScan(source).verbatimSegments else {
+            return source
+        }
+        return result
+    }
 
-        // 找出 page markers 的位置
-        let pagePattern = #"%%\s*===\s*Page\s+\d+\s*==="#
-        guard let pageRegex = try? NSRegularExpression(pattern: pagePattern) else { return source }
+    /// `removeCrossPageDuplicates` 的刪除計畫（0 起算的行號）。`planned` 是計畫排入的所有行（含被否決的），
+    /// `deleted` 是實際刪除的行，永遠是 `planned` 的子集。`applyVetoes` 為 false 時不否決（`deleted ==
+    /// planned`），供測試確認否決只會減少刪除。
+    static func crossPageDuplicatePlan(
+        _ source: String, windowSize: Int = 5, applyVetoes: Bool = true
+    ) -> (planned: Set<Int>, deleted: Set<Int>) {
+        guard windowSize > 0, source.contains("===") else { return ([], []) }
+        let scan = LaTeXSourceScan(source)
+        let boundaries = scan.markerLines
+        guard !boundaries.isEmpty else { return ([], []) }
+        // nil（數學配對不一致）時否決 2 對每一段都成立；計畫照常排，才能與不否決時比較。
+        let mathAtLineStart = scan.mathModeAtLineStarts()
+        let alignmentAtLineStart = scan.environmentAtLineStarts(LaTeXSourceScan.alignmentEnvironments)
 
-        var pageBoundaries: [Int] = []
-        for (i, line) in lines.enumerated() {
-            let ns = line as NSString
-            if pageRegex.firstMatch(in: line, range: NSRange(location: 0, length: ns.length)) != nil {
-                pageBoundaries.append(i)
+        // scan 的行與以 LF 切開的行一一對應（lineStarts 也只以 LF 分行）。
+        let lines = source.components(separatedBy: "\n")
+        let blanks = CharacterSet.whitespaces.union(CharacterSet(charactersIn: "\r"))
+        let keys = lines.map { $0.trimmingCharacters(in: blanks) }
+        let barrier = lines.indices.map { scan.lineTouchesVerbatim($0) }
+        let skipped = keys.map { $0.isEmpty || $0.hasPrefix("%%") }
+
+        var planned = Set<Int>()
+        var deleted = Set<Int>()
+
+        /// 否決 3：`line` 之前最後一行有程式碼的行（略過空行、`%%` 行、已實際刪除的行、只有註解的行）
+        /// 是否以控制序列結尾。
+        func controlSequenceBefore(_ line: Int) -> Bool {
+            var previous = line - 1
+            while previous >= 0 {
+                if !skipped[previous] && !deleted.contains(previous),
+                   let ends = scan.lineEndsWithControlSequence(previous) {
+                    return ends
+                }
+                previous -= 1
             }
+            return false
         }
 
-        guard !pageBoundaries.isEmpty else { return source }
+        /// 否決 1～5 都不成立。
+        func accepted(_ block: [Int], tailBlock: [Int], boundary: Int) -> Bool {
+            guard applyVetoes else { return true }
+            guard let math = mathAtLineStart, !math[boundary] else { return false }
+            guard let alignment = alignmentAtLineStart, !alignment[boundary] else { return false }
+            guard block.allSatisfy({ scan.lineLooksLikeProse($0) }) else { return false }
+            guard let first = tailBlock.first, !controlSequenceBefore(first) else { return false }
+            guard let last = block.last, scan.lineEndsWithControlSequence(last) != true else { return false }
+            return true
+        }
 
-        // 在每個 page boundary，比較前後 windowSize 行是否重複
-        var linesToRemove = Set<Int>()
+        for (position, boundary) in boundaries.enumerated() {
+            let pageStart = position > 0 ? boundaries[position - 1] + 1 : 0
+            let nextBoundary = position + 1 < boundaries.count ? boundaries[position + 1] : lines.count
+            var tail: [Int] = []
+            var back = boundary - 1
+            while back >= pageStart && tail.count < windowSize && !barrier[back] {
+                if !skipped[back] && !planned.contains(back) { tail.append(back) }
+                back -= 1
+            }
+            tail.reverse()
 
-        for boundary in pageBoundaries {
-            let beforeStart = max(0, boundary - windowSize)
-            let afterEnd = min(lines.count, boundary + windowSize + 1)
-
-            let beforeLines = Array(lines[beforeStart..<boundary])
-                .map { $0.trimmingCharacters(in: .whitespaces) }
-                .filter { !$0.isEmpty && !$0.hasPrefix("%%") }
-
-            let afterLines = Array(lines[(boundary + 1)..<afterEnd])
-                .map { $0.trimmingCharacters(in: .whitespaces) }
-                .filter { !$0.isEmpty && !$0.hasPrefix("%%") }
-
-            // 找出 afterLines 中與 beforeLines 末尾重複的行
-            for (j, afterLine) in afterLines.enumerated() {
-                if beforeLines.contains(where: { $0 == afterLine }) {
-                    let actualIndex = boundary + 1 + j
-                    if actualIndex < lines.count {
-                        let trimmed = lines[actualIndex].trimmingCharacters(in: .whitespaces)
-                        if trimmed == afterLine {
-                            linesToRemove.insert(actualIndex)
-                        }
-                    }
+            while true {
+                var head: [Int] = []
+                var forward = boundary + 1
+                while forward < nextBoundary && head.count < windowSize && !barrier[forward] {
+                    if !skipped[forward] && !planned.contains(forward) { head.append(forward) }
+                    forward += 1
+                }
+                let overlap = stride(from: min(tail.count, head.count), through: 1, by: -1).first { k in
+                    zip(tail.suffix(k), head.prefix(k)).allSatisfy { keys[$0] == keys[$1] }
+                        && scan.linesAreSelfBalanced(Array(head.prefix(k)))
+                } ?? 0
+                guard overlap > 0 else { break }
+                let block = Array(head.prefix(overlap))
+                planned.formUnion(block)
+                if accepted(block, tailBlock: Array(tail.suffix(overlap)), boundary: boundary) {
+                    deleted.formUnion(block)
                 }
             }
         }
-
-        guard !linesToRemove.isEmpty else { return source }
-
-        return lines.enumerated()
-            .filter { !linesToRemove.contains($0.offset) }
-            .map { $0.element }
-            .joined(separator: "\n")
+        return (planned, deleted)
     }
 
     /// 跳脫貨幣符號 $（非數學模式的 $）。
     /// 回傳修正後的文字和跳脫的數量。
+    ///
+    /// ## 冪等（PsychQuant/pdf-to-latex-swift#4）
+    ///
+    /// 判斷「這個 `$` 是否已跳脫」看它前面連續反斜線的**奇偶**：奇數個（1、3、5…）代表最後一個反斜線
+    /// 已經跳脫了這個 `$`（例如 `\$15`），維持原樣、不計入跳脫數。偶數個（含 0，例如 `$15` 或
+    /// `\\$15`——後者的兩個反斜線是 LaTeX 換行指令 `\\`，跟 `$` 本身跳脫與否無關）代表這個 `$` 未跳脫，
+    /// 補一個反斜線、計入跳脫數。前面已有的反斜線原樣保留，只在 `$` 前多插入一個。
     public static func escapeCurrencyDollars(_ source: String) -> (result: String, count: Int) {
         let lines = source.components(separatedBy: "\n")
         var result: [String] = []
         var totalCount = 0
+
+        // 找連續反斜線（可為 0）後面接 $ 再接數字的模式（如 $100、\$100、\\$100）。
+        let pattern = #"(\\*)\$(\d)"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else {
+            return (source, 0)
+        }
 
         for line in lines {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
@@ -164,54 +333,39 @@ public struct LaTeXNormalizer: Sendable {
                 result.append(line)
                 continue
             }
-            // 找 $ 後面接數字的模式（如 $100）
-            let pattern = #"\$(\d)"#
-            guard let regex = try? NSRegularExpression(pattern: pattern) else {
+            let ns = line as NSString
+            let range = NSRange(location: 0, length: ns.length)
+            let matches = regex.matches(in: line, range: range)
+            guard !matches.isEmpty else {
                 result.append(line)
                 continue
             }
-            let ns = line as NSString
-            let range = NSRange(location: 0, length: ns.length)
-            let matches = regex.numberOfMatches(in: line, range: range)
-            if matches > 0 {
-                let replaced = regex.stringByReplacingMatches(in: line, range: range, withTemplate: "\\\\\\$$1")
-                result.append(replaced)
-                totalCount += matches
-            } else {
-                result.append(line)
+
+            var pieces: [String] = []
+            var lastEnd = 0
+            var lineCount = 0
+            for match in matches {
+                let backslashRange = match.range(at: 1)
+                let digitRange = match.range(at: 2)
+                pieces.append(ns.substring(with: NSRange(location: lastEnd, length: match.range.location - lastEnd)))
+                let backslashes = ns.substring(with: backslashRange)
+                let digit = ns.substring(with: digitRange)
+                if backslashRange.length.isMultiple(of: 2) {
+                    // 偶數個（含 0）反斜線：$ 未跳脫，補一個反斜線。
+                    pieces.append(backslashes + "\\$" + digit)
+                    lineCount += 1
+                } else {
+                    // 奇數個反斜線：最後一個已經跳脫了這個 $，原樣保留。
+                    pieces.append(backslashes + "$" + digit)
+                }
+                lastEnd = match.range.location + match.range.length
             }
+            pieces.append(ns.substring(from: lastEnd))
+            result.append(pieces.joined())
+            totalCount += lineCount
         }
 
         return (result.joined(separator: "\n"), totalCount)
-    }
-
-    /// 修正圖片的 scale 設定，使用 manifest 中的原始尺寸資訊。
-    public static func fixImageScale(_ source: String, projectDir: URL) -> String {
-        // 讀取 manifest 中的 block 資訊來計算正確的 scale
-        // 如果沒有 manifest 或無法解析，保持原樣
-        let manifestURL = projectDir.appendingPathComponent("manifest.json")
-        guard FileManager.default.fileExists(atPath: manifestURL.path) else { return source }
-
-        // 將 \includegraphics[scale=X] 中不合理的 scale 值修正
-        let pattern = #"\\includegraphics\[scale=(\d+\.?\d*)\]"#
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return source }
-        let ns = source as NSString
-        let range = NSRange(location: 0, length: ns.length)
-
-        var result = source
-        let matches = regex.matches(in: source, range: range).reversed()
-        for match in matches {
-            let scaleStr = ns.substring(with: match.range(at: 1))
-            guard let scale = Double(scaleStr) else { continue }
-            // scale > 2 通常是 AI 幻覺，修正為 0.8
-            if scale > 2.0 {
-                let oldText = ns.substring(with: match.range)
-                let newText = oldText.replacingOccurrences(of: "scale=\(scaleStr)", with: "scale=0.8")
-                result = (result as NSString).replacingCharacters(
-                    in: match.range, with: newText)
-            }
-        }
-        return result
     }
 
     // MARK: - Project-Level Normalization
@@ -441,7 +595,8 @@ public struct LaTeXNormalizer: Sendable {
         mainSource = Self.fixTagInAligned(mainSource)
 
         // 9. 修正跨頁列表環境拆分
-        mainSource = Self.fixSplitListEnvironments(mainSource)
+        let splitList = Self.applySplitListFixes(mainSource)
+        mainSource = splitList.result
 
         // 10. 修正被誤逃脫的數學模式 $
         let (unescapedMain, unescapeCount) = Self.fixMisescapedMathDollars(mainSource)
@@ -455,12 +610,35 @@ public struct LaTeXNormalizer: Sendable {
         // 12. 確保 \end{document} 存在
         mainSource = Self.ensureEndDocument(mainSource)
 
-        // 13. 在章節邊界設定原始頁碼
-        mainSource = Self.insertPageCounters(mainSource)
+        // 13. 還原原始頁碼（第一個 page marker、章節邊界、切回 arabic）。
+        //     依賴 %% === Page N === 標記，必須在步驟 15 移除標記之前執行，
+        //     也必須在 5.5／5.6 章節修正之後執行（才看得到修正後的 \chapter）。
+        //     manifest 有 PDF page labels 時依 label 決定樣式與值（PsychQuant/macdoc#211）。
+        let pageLabels = Self.manifestPageLabels(projectDir: mainTexURL.deletingLastPathComponent())
+        let pageCounters = Self.applyPageCounters(mainSource, pageLabels: pageLabels)
+        mainSource = pageCounters.result
 
-        // 14. 修正圖片 scale（需要 manifest + responses）
+        // 13.5 有章節頁的頁碼是偶數時改用 openany（PsychQuant/macdoc#210）：book 預設的 openright
+        //      會在它前面補一張同頁碼的空白頁。依章名之後的 counter 判斷（marker 已移除時也認得），
+        //      所以要在步驟 13 之後；改的是 \documentclass 所在的檔案（外部 preamble 或主檔）。
+        var chapterOpening = ChapterOpeningOutcome.notNeeded
+        if Self.chapterPageCounterValues(mainSource).contains(where: { $0.isMultiple(of: 2) }) {
+            if let preamble = preambleSource {
+                let opened = Self.ensureOpenAny(preamble)
+                preambleSource = opened.result
+                chapterOpening = opened.outcome
+            } else {
+                let opened = Self.ensureOpenAny(mainSource)
+                mainSource = opened.result
+                chapterOpening = opened.outcome
+            }
+        }
+
+        // 14. 依 FigureRegion.bbox 還原圖片寬度（需要 manifest + responses + page marker；
+        //     必須在步驟 15 移除標記之前）。未改寫者連同原因記入報告，不套任何 fallback 比例。
         let projectDir = mainTexURL.deletingLastPathComponent()
-        mainSource = Self.fixImageScale(mainSource, projectDir: projectDir)
+        let figureWidths = Self.applyFigureWidths(mainSource, projectDir: projectDir)
+        mainSource = figureWidths.result
 
         // 15. 套用既有的字串級清理（符號替換、跨頁重複、頁面標記）
         mainSource = applySymbolRules(mainSource)
@@ -490,7 +668,12 @@ public struct LaTeXNormalizer: Sendable {
             paperSizeFixed: paperSizeFixed,
             fontPackageFixed: fontPackageFixed,
             fontSizeFixed: fontSizeFixed,
-            marginsFixed: marginsFixed
+            marginsFixed: marginsFixed,
+            figureWidthResolutions: figureWidths.resolutions,
+            unreadableResponseFiles: figureWidths.unreadableResponseFiles,
+            pageCounterNotes: pageCounters.notes,
+            chapterOpening: chapterOpening,
+            splitListNotes: splitList.notes
         )
     }
 
@@ -1246,100 +1429,225 @@ public struct LaTeXNormalizer: Sendable {
 
     // MARK: - Split List Environment Fix
 
-    /// 修正跨頁時列表環境被過早關閉的問題。
-    /// 偵測 \end{enumerate/itemize} 後接頁面標記再接 \item 的模式，
-    /// 移除過早的 \end{...} 並在孤立 items 後補上正確的結束標記。
-    /// 冪等：已正確配對的環境不會被修改。
+    /// 相容 API：回傳 `applySplitListFixes(_:)` 的改寫結果。
     public static func fixSplitListEnvironments(_ source: String) -> String {
-        let lines = source.components(separatedBy: "\n")
-        let pagePattern = #"%%\s*===\s*Page\s+\d+\s*==="#
+        applySplitListFixes(source).result
+    }
 
-        // 第一遍：找出需要移除的 \end{...} 行索引和需要插入 \end{...} 的位置
+    /// 無法以 `\begin`／`\end` 建模的列表指令（封閉列舉，不得依性質相似類推）：直接開關 LaTeX 列表的
+    /// `\list`、`\trivlist`，以及以指令形式使用、內部會開關列表的環境（`\itemize`、`\enumerate`、
+    /// `\description`；以 trivlist 實作的 `\center`、`\flushleft`、`\flushright`；以 list 實作的
+    /// `\quote`、`\quotation`、`\verse`），各含 `\end…` 形式。它們開的列表不在環境堆疊裡，堆疊判斷
+    /// 「沒有列表還開著」就不成立（Codex R5：`\list{--}{}` … `\endlist` 裡的 `\item`）。
+    static let unmodelledListCommands: Set<String> = {
+        let names = ["list", "trivlist", "itemize", "enumerate", "description", "center", "flushleft",
+                     "flushright", "quote", "quotation", "verse"]
+        return Set(names + names.map { "end" + $0 })
+    }()
+
+    /// 修正跨頁時列表環境被過早關閉的問題：AI 逐頁轉寫時，前一頁結尾關閉了列表，下一頁開頭的 `\item`
+    /// 就成了孤立的 item（LaTeX 報 `Lonely \item`）。移除過早的 `\end{…}`，並在孤立 items 之後補上結尾
+    /// （後面已有結尾時沿用）。
+    ///
+    /// ## 何時修正（PsychQuant/macdoc#215、Codex R4；以下條件都要成立）
+    ///
+    /// 依作用中的程式碼（`LaTeXSourceScan.isActive`：不含註解、verbatim、巨集定義、document 之外）追蹤
+    /// 環境堆疊。堆疊模擬的是「已修正的文件」：同一輪較早的修正會讓列表繼續開著，所以同一個列表連續跨好幾頁
+    /// 也一輪修完，第二輪不再改（冪等）。
+    ///
+    /// 1. 過早的結尾：整行恰好是 `\end{enumerate}` 或 `\end{itemize}`（去頭尾空白與 CR），不碰到 verbatim，
+    ///    而且它關閉的是堆疊頂端的同名環境、關閉後**沒有任何環境還開著**。列表外面還有環境時不修：外層
+    ///    是列表時 `\item` 屬於外層；`center`、`quote` 等本身是 trivlist，`\item` 在裡面也合法（pdflatex
+    ///    實測可編譯），無法確定是孤立的。
+    /// 2. 它之後到第一個 `\item` 之間只有空行與 page marker，且**至少有一個 page marker**（只修跨頁）。
+    ///    `\item` 指該行第一個 token 是作用中的控制字 `\item`（`\itemsep` 不算）。
+    /// 3. 孤立 items：從第一個 `\item` 起，連續的 `\item` 行、空行與 marker 行；這一段裡的環境必須自己配對
+    ///    完整（否則補上的結尾會落進內層環境）。
+    /// 4. 孤立 items 之後（略過空行與 marker）若整行恰好是同名的 `\end{…}`，就沿用它；否則在最後一個孤立
+    ///    item 之後補上一行。補上的位置若是 verbatim 內容（例如該行以 `\verb` 結尾），這一處整個不修正。
+    ///
+    /// 空行與 marker 行都必須不碰到 verbatim。遇到無法配對的 `\end{…}`（或讀不到環境名稱）時，之後的結構
+    /// 無法確定，不再找新的修正（回報 `unmatchedEnvironmentEnd`）。verbatim 類環境與 `\verb` 裡長得像
+    /// marker、`\end{…}`、`\item` 的文字都不算。編輯後 verbatim 內容有任何變化就整份不動（安全網）。
+    ///
+    /// ## 整份不修正（Codex R5）
+    ///
+    /// 作用中的程式碼裡只要出現 `unmodelledListCommands` 的任一個，就不做任何修正，回報第一個出現的位置
+    /// （`unmodelledListCommand`）。巨集定義裡的不算（定義處不執行）；但巨集不展開，以其他名稱包裝的
+    /// 列表指令認不出來。
+    public static func applySplitListFixes(_ source: String) -> SplitListReport {
+        let scan = LaTeXSourceScan(source)
+        if let word = scan.controlWords.first(where: {
+            unmodelledListCommands.contains($0.name) && scan.isActive($0.start)
+        }) {
+            return SplitListReport(result: source, notes: [
+                SplitListNote(line: scan.line(of: word.start) + 1, kind: .unmodelledListCommand(name: word.name)),
+            ])
+        }
+        // scan 的行與以 LF 切開的行一一對應。
+        let lines = source.components(separatedBy: "\n")
+        let markerLines = Set(scan.markerLines)
+        let blanks = CharacterSet.whitespaces.union(CharacterSet(charactersIn: "\r"))
+        let wordsByStart = Dictionary(
+            scan.controlWords.map { ($0.start, $0) }, uniquingKeysWith: { first, _ in first }
+        )
+
+        func trimmed(_ line: Int) -> String { lines[line].trimmingCharacters(in: blanks) }
+        /// 空行或 page marker 行，且不碰到 verbatim。
+        func isSkippable(_ line: Int) -> Bool {
+            guard !scan.lineTouchesVerbatim(line) else { return false }
+            return markerLines.contains(line) || trimmed(line).isEmpty
+        }
+        /// 該行第一個 token 是作用中的 `\item`。
+        func startsWithItem(_ line: Int) -> Bool {
+            guard let first = scan.firstNonBlank(line: line), scan.isActive(first) else { return false }
+            return wordsByStart[first]?.name == "item"
+        }
+        /// 整行恰好是 `\end{name}`、不碰到 verbatim，且那個 `\end` 是作用中的程式碼。
+        func isWholeLineEnd(_ line: Int, _ name: String) -> Bool {
+            guard trimmed(line) == "\\end{\(name)}", !scan.lineTouchesVerbatim(line),
+                  let first = scan.firstNonBlank(line: line) else { return false }
+            return scan.isActive(first)
+        }
+
+        struct EnvironmentEvent {
+            let isBegin: Bool
+            /// nil：讀不到環境名稱。
+            let name: String?
+            let line: Int
+        }
+        let events: [EnvironmentEvent] = scan.controlWords.compactMap { word in
+            guard word.name == "begin" || word.name == "end", scan.isActive(word.start) else { return nil }
+            let name = scan.readGroupArgument(from: word.end)?.text.trimmingCharacters(in: .whitespaces)
+            return EnvironmentEvent(isBegin: word.name == "begin", name: name, line: scan.line(of: word.start))
+        }
+
         struct SplitFix {
             let removeEndLine: Int
-            let envType: String  // "enumerate" 或 "itemize"
-            let insertEndAfterLine: Int?  // 若後方沒有 \end{...} 則需插入
+            let envType: String
+            /// 需要補上結尾時，補在這一行之後。
+            let insertEndAfterLine: Int?
         }
-
         var fixes: [SplitFix] = []
-        var i = 0
+        var notes: [SplitListNote] = []
+        var stack: [String] = []
+        var index = 0
 
-        while i < lines.count {
-            let trimmed = lines[i].trimmingCharacters(in: .whitespaces)
-
-            // 偵測 \end{enumerate} 或 \end{itemize}
-            var envType: String? = nil
-            if trimmed == "\\end{enumerate}" { envType = "enumerate" }
-            else if trimmed == "\\end{itemize}" { envType = "itemize" }
-
-            if let env = envType {
-                // 往後掃描：跳過空行和頁面標記
-                var j = i + 1
-                while j < lines.count {
-                    let next = lines[j].trimmingCharacters(in: .whitespaces)
-                    if next.isEmpty || next.range(of: pagePattern, options: .regularExpression) != nil {
-                        j += 1
-                    } else {
-                        break
-                    }
-                }
-
-                // 下一個非空行是否以 \item 開頭？
-                if j < lines.count && lines[j].trimmingCharacters(in: .whitespaces).hasPrefix("\\item") {
-                    // 找到跨頁拆分！找出孤立 items 的結尾
-                    var lastItemLine = j
-                    var k = j + 1
-                    while k < lines.count {
-                        let kTrimmed = lines[k].trimmingCharacters(in: .whitespaces)
-                        if kTrimmed.hasPrefix("\\item") {
-                            lastItemLine = k
-                            k += 1
-                        } else if kTrimmed.isEmpty || kTrimmed.range(of: pagePattern, options: .regularExpression) != nil {
-                            k += 1
-                        } else {
-                            break
-                        }
-                    }
-
-                    // 檢查孤立 items 後是否已有 \end{...}
-                    var hasClosingEnd = false
-                    var checkLine = lastItemLine + 1
-                    while checkLine < lines.count {
-                        let check = lines[checkLine].trimmingCharacters(in: .whitespaces)
-                        if check.isEmpty || check.range(of: pagePattern, options: .regularExpression) != nil {
-                            checkLine += 1
-                            continue
-                        }
-                        if check == "\\end{\(env)}" {
-                            hasClosingEnd = true
-                        }
-                        break
-                    }
-
-                    fixes.append(SplitFix(
-                        removeEndLine: i,
-                        envType: env,
-                        insertEndAfterLine: hasClosingEnd ? nil : lastItemLine
-                    ))
-                }
+        eventLoop: while index < events.count {
+            let event = events[index]
+            guard let name = event.name else {
+                notes.append(SplitListNote(line: event.line + 1, kind: .unmatchedEnvironmentEnd))
+                break
             }
-            i += 1
+            if event.isBegin {
+                stack.append(name)
+                index += 1
+                continue
+            }
+            guard stack.last == name else {  // 無法配對：之後的結構無法確定
+                notes.append(SplitListNote(line: event.line + 1, kind: .unmatchedEnvironmentEnd))
+                break
+            }
+
+            // 條件 1：整行的過早結尾，關閉後沒有任何環境還開著。
+            let i = event.line
+            guard (name == "enumerate" || name == "itemize"), stack.count == 1, isWholeLineEnd(i, name) else {
+                stack.removeLast()
+                index += 1
+                continue
+            }
+
+            // 條件 2：之後只有空行與 marker（至少一個 marker），接著是 \item。
+            var j = i + 1
+            var sawMarker = false
+            while j < lines.count && isSkippable(j) {
+                if markerLines.contains(j) { sawMarker = true }
+                j += 1
+            }
+            guard sawMarker, j < lines.count, startsWithItem(j) else {
+                stack.removeLast()
+                index += 1
+                continue
+            }
+
+            // 條件 3：孤立 items 的範圍，其中的環境自己配對完整。
+            var lastItemLine = j
+            var k = j + 1
+            while k < lines.count && (startsWithItem(k) || isSkippable(k)) {
+                if startsWithItem(k) { lastItemLine = k }
+                k += 1
+            }
+            var runEnd = index + 1
+            var runStack: [String] = []
+            var runBalanced = true
+            while runEnd < events.count && events[runEnd].line <= lastItemLine {
+                let inner = events[runEnd]
+                guard let innerName = inner.name else {
+                    notes.append(SplitListNote(line: inner.line + 1, kind: .unmatchedEnvironmentEnd))
+                    break eventLoop
+                }
+                if inner.isBegin {
+                    runStack.append(innerName)
+                } else if runStack.last == innerName {
+                    runStack.removeLast()
+                } else {
+                    runBalanced = false
+                    break
+                }
+                runEnd += 1
+            }
+            guard runBalanced && runStack.isEmpty else {
+                stack.removeLast()
+                index += 1
+                continue
+            }
+
+            // 條件 4：沿用後面既有的結尾，或補上一行（補的位置不可在 verbatim 裡）。
+            var checkLine = lastItemLine + 1
+            while checkLine < lines.count && isSkippable(checkLine) { checkLine += 1 }
+            let hasClosingEnd = checkLine < lines.count && isWholeLineEnd(checkLine, name)
+            if !hasClosingEnd && scan.lineEndIsVerbatim(lastItemLine) {
+                stack.removeLast()
+                index += 1
+                continue
+            }
+
+            fixes.append(SplitFix(
+                removeEndLine: i, envType: name, insertEndAfterLine: hasClosingEnd ? nil : lastItemLine
+            ))
+            notes.append(SplitListNote(line: i + 1, kind: .listRejoined(environment: name)))
+            // 模擬修正後的文件：列表繼續開著；孤立 items 的環境已配對完整；補上的結尾在它們之後關閉列表。
+            index = runEnd
+            if !hasClosingEnd {
+                stack.removeLast()
+            }
         }
 
-        guard !fixes.isEmpty else { return source }
+        guard !fixes.isEmpty else { return SplitListReport(result: source, notes: notes) }
 
-        // 套用修正（從後往前以免索引偏移）
+        // 套用修正（從後往前以免索引偏移）。補上的行沿用檔案的換行。
+        let crlf = scan.lineEnding == "\r\n"
         var resultLines = lines
         for fix in fixes.reversed() {
-            // 插入 \end{...}（若需要）
             if let insertAfter = fix.insertEndAfterLine {
-                resultLines.insert("\\end{\(fix.envType)}", at: insertAfter + 1)
+                let closing = "\\end{\(fix.envType)}"
+                if insertAfter + 1 < resultLines.count {
+                    resultLines.insert(crlf ? closing + "\r" : closing, at: insertAfter + 1)
+                } else {
+                    // 最後一行（沒有結尾換行）：換行加在原本的最後一行，補上的結尾成為新的最後一行。
+                    if crlf { resultLines[insertAfter] += "\r" }
+                    resultLines.append(closing)
+                }
             }
-            // 移除過早的 \end{...}
             resultLines.remove(at: fix.removeEndLine)
         }
 
-        return resultLines.joined(separator: "\n")
+        let result = resultLines.joined(separator: "\n")
+        // 安全網：與 removeCrossPageDuplicates 相同，verbatim 有任何變化就整份不動（修正紀錄一併捨棄）。
+        guard LaTeXSourceScan(result).verbatimSegments == scan.verbatimSegments else {
+            return SplitListReport(result: source, notes: notes.filter { $0.kind == .unmatchedEnvironmentEnd })
+        }
+        return SplitListReport(result: result, notes: notes)
     }
 
     // MARK: - End Document
@@ -1355,8 +1663,19 @@ public struct LaTeXNormalizer: Sendable {
     // MARK: - Page Markers
 
     /// 移除 %% === Page N === 標記行。
+    /// 只移除「整行恰好是 marker」的行（`LaTeXSourceScan.markerLines`），連同該行的換行一起移除，
+    /// 不動其他行、不合併行：其他註解中間的 marker 文字（`% 例：%% === Page 12 ===`）、marker
+    /// 後面接說明的行、verbatim 類環境與 `\verb` 內的文字、巨集定義內的註解都保留原樣。
     func removePageMarkers(_ source: String) -> String {
-        let pattern = #"%%\s*===\s*Page\s+\d+\s*===\s*\n?"#
-        return source.replacingOccurrences(of: pattern, with: "", options: .regularExpression)
+        guard source.contains("===") else { return source }
+        let scan = LaTeXSourceScan(source)
+        guard !scan.markerLines.isEmpty else { return source }
+        var units = scan.units
+        for line in scan.markerLines.reversed() {
+            let start = scan.lineStarts[line]
+            let end = line + 1 < scan.lineStarts.count ? scan.lineStarts[line + 1] : units.count
+            units.removeSubrange(start..<end)
+        }
+        return String(decoding: units, as: UTF16.self)
     }
 }

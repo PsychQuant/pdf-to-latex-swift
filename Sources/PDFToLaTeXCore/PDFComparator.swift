@@ -23,6 +23,8 @@ public struct PDFComparisonReport: Codable, Sendable {
     public let averageSimilarity: Double
     public let typography: TypographyComparison?
     public let drillDown: [ChapterDrillDown]
+    /// Page sizes of both documents (absent in reports saved before 0.6.0).
+    public let pageGeometry: PageGeometryComparison?
 }
 
 /// 單章比較結果。
@@ -66,6 +68,19 @@ public struct SegmentComparison: Codable, Sendable {
 
 /// 章節對齊式 PDF 比較器。使用 PDFKit 原生提取文字。
 public struct PDFComparator: Sendable {
+
+    /// Typography section: the nearest standard paper class of page 1
+    /// (±3 mm), not an exact size; exact sizes are in PAGE GEOMETRY.
+    static func paperClassLine(original: String, reproduced: String) -> String {
+        let match = original == reproduced ? "MATCH" : "MISMATCH"
+        return "  Paper class: orig=\(original)  repr=\(reproduced)  [\(match)] (page 1, ±3 mm)"
+    }
+
+    /// SUMMARY: the paper class verdict next to the font verdict; the
+    /// exact page-size verdict is printed on its own line after it.
+    static func summaryPaperClassLine(paperMatches: Bool, fontMatches: Bool) -> String {
+        "  Paper class: \(paperMatches ? "OK" : "MISMATCH")  Font: \(fontMatches ? "OK" : "MISMATCH")"
+    }
 
     public init() {}
 
@@ -262,14 +277,13 @@ public struct PDFComparator: Sendable {
         var typoComparison: TypographyComparison?
 
         if let mo = metaOrig, let mr = metaRepr {
-            let paperMatch = mo.paperSize == mr.paperSize ? "MATCH" : "MISMATCH"
             let fontMatch = mo.dominantFontFamily == mr.dominantFontFamily ? "MATCH" : "MISMATCH"
 
             let sizeMatch = mo.bodyFontSizePt == mr.bodyFontSizePt ? "MATCH" : "MISMATCH"
 
             let encMatch = mo.fontEncoding == mr.fontEncoding ? "MATCH" : "MISMATCH"
 
-            print("  Paper size:  orig=\(mo.paperSize.rawValue)  repr=\(mr.paperSize.rawValue)  [\(paperMatch)]")
+            print(Self.paperClassLine(original: mo.paperSize.rawValue, reproduced: mr.paperSize.rawValue))
             print("  Font family: orig=\(mo.dominantFontFamily.rawValue)  repr=\(mr.dominantFontFamily.rawValue)  [\(fontMatch)]")
             print("  Encoding:    orig=\(mo.fontEncoding.rawValue)  repr=\(mr.fontEncoding.rawValue)  [\(encMatch)]")
             print("  Body size:   orig=\(mo.bodyFontSizePt)pt  repr=\(mr.bodyFontSizePt)pt  [\(sizeMatch)]")
@@ -416,16 +430,21 @@ public struct PDFComparator: Sendable {
         } else {
             print("  Missing chapters: \(missing)")
         }
+        let geometry = PageGeometryComparison.compare(original: docOrig, reproduced: docRepr)
         if let tc = typoComparison {
-            let paperOk = tc.origPaperSize == tc.reprPaperSize ? "OK" : "MISMATCH"
-            let fontOk = tc.origFontFamily == tc.reprFontFamily ? "OK" : "MISMATCH"
-            print("  Paper: \(paperOk)  Font: \(fontOk)")
+            print(Self.summaryPaperClassLine(paperMatches: tc.origPaperSize == tc.reprPaperSize,
+                                             fontMatches: tc.origFontFamily == tc.reprFontFamily))
         }
+        print("  Page sizes: \(geometry.verdict)")
         print("  Images: \(imgRepr) (reproduced) vs \(imgOrig) (original embedded)")
         if !lowSimChapters.isEmpty {
             let chNums = lowSimChapters.map { "\($0.chapter)" }.joined(separator: ", ")
             print("  Low-similarity chapters: \(chNums)")
         }
+
+        // ─── Page Geometry ────────────────────────────────
+        printHeader("PAGE GEOMETRY")
+        geometry.printReport()
 
         // Build report
         let report = PDFComparisonReport(
@@ -446,7 +465,8 @@ public struct PDFComparator: Sendable {
             averageCoverage: round4(avgCov),
             averageSimilarity: round4(avgSim),
             typography: typoComparison,
-            drillDown: drillDownResults
+            drillDown: drillDownResults,
+            pageGeometry: geometry
         )
 
         // Save JSON

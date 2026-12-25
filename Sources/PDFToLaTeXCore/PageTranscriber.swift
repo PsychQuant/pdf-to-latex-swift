@@ -7,7 +7,8 @@ import Foundation
 /// - `accumulated.tex`：從 `tex/page-NNNN.tex` 自動組合的完整文件（derived, 每次重建）
 /// - `tex/page-NNNN.tex`：每頁獨立的 LaTeX 片段（source of truth）
 /// - `responses/pages-NNN-NNN.json`：每次 AI 呼叫的原始回應
-/// - `figures/pNNN-figNN.png`：裁切的 figure 圖片
+/// - `figures/p<頁碼>-<id>.png`：裁切的 figure 圖片（路徑一定帶頁碼，見 `FigureAssetPath`；
+///   PsychQuant/macdoc#208）
 public struct PageTranscriber: Sendable {
     public init() {}
 
@@ -49,7 +50,7 @@ public struct PageTranscriber: Sendable {
 
         guard !pendingPages.isEmpty else {
             // 即使沒有新頁面要轉，也重建 accumulated.tex 確保一致
-            let accumulated = rebuildAccumulated(pageNumbers: pageNumbers, texDir: texDir, projectRoot: project.root)
+            let accumulated = try rebuildAccumulated(pageNumbers: pageNumbers, texDir: texDir, projectRoot: project.root)
             try accumulated.write(to: accumulatedURL, atomically: true, encoding: .utf8)
             print("所有頁面已轉寫完成。")
             return []
@@ -164,15 +165,28 @@ public struct PageTranscriber: Sendable {
                 break
             }
 
+            // 這一批實際送給 AI 的頁碼所對應的 manifest 紀錄——AI 回傳的頁碼若不在這批裡，
+            // 這批回應的 bbox 不是分析那張圖得出的，就算 manifest 裡剛好有那頁的渲染圖也不可信任
+            // （PsychQuant/macdoc#221 第二輪審查）。
+            let batchPageRecords = Self.batchRestrictedPageRecords(project.manifest.pages, batchPages: batchPages)
+
             // Post-process 每一頁
             for pageResult in response.pages {
-                // 1. 裁切 figures
-                for figure in pageResult.figures {
-                    guard figure.bbox.count == 4 else { continue }
-                    if let imgPath = imagePaths.first(where: {
-                        $0.contains(String(format: "page-%04d", pageResult.page))
-                    }) ?? imagePaths.first {
-                        cropFigure(figure: figure, pageImagePath: imgPath, figuresDir: figuresDir)
+                // 1. 裁切 figures（帶頁碼前綴）、LaTeX 路徑改寫成裁切檔並補寬度（#208、#209）
+                let pageImagePath = Self.resolvedPageImagePath(forPage: pageResult.page, in: batchPageRecords)
+                let pageWidth = batchPageRecords.first(where: { $0.number == pageResult.page })?.width
+                let processed = Self.postProcessPage(
+                    pageResult, pageImagePath: pageImagePath, pageWidth: pageWidth, projectRoot: project.root
+                )
+                for note in processed.notes {
+                    print("⚠ \(note)")
+                }
+                for resolution in processed.figureReport.resolutions {
+                    switch resolution.outcome {
+                    case .widthApplied, .explicitSizePreserved:
+                        continue
+                    default:
+                        print("⚠ 第 \(pageResult.page) 頁 \(resolution.path)（第 \(resolution.line) 行）未補寬度：\(resolution.outcome)")
                     }
                 }
 
@@ -180,7 +194,7 @@ public struct PageTranscriber: Sendable {
                 let pageTexURL = texDir.appendingPathComponent(
                     String(format: "page-%04d.tex", pageResult.page)
                 )
-                try pageResult.latex.write(to: pageTexURL, atomically: true, encoding: .utf8)
+                try processed.latex.write(to: pageTexURL, atomically: true, encoding: .utf8)
 
                 allResults.append(pageResult)
                 print("ok page \(pageResult.page) (\(pageResult.figures.count) figures)")
@@ -190,7 +204,7 @@ public struct PageTranscriber: Sendable {
             try updatePreambleIfNeeded(projectRoot: project.root, texDir: texDir, pageNumbers: pageNumbers)
 
             // 4. 每批完成後重建 accumulated.tex
-            let updatedAccumulated = rebuildAccumulated(pageNumbers: pageNumbers, texDir: texDir, projectRoot: project.root)
+            let updatedAccumulated = try rebuildAccumulated(pageNumbers: pageNumbers, texDir: texDir, projectRoot: project.root)
             try updatedAccumulated.write(to: accumulatedURL, atomically: true, encoding: .utf8)
 
             // Update manifest
@@ -327,17 +341,26 @@ public struct PageTranscriber: Sendable {
 
     /// 從所有已存在的 per-page .tex 檔案重建完整的可編譯 LaTeX 文件。
     /// 包含 preamble（\\input{preamble}）和 \\end{document}。
-    private func rebuildAccumulated(pageNumbers: [Int], texDir: URL, projectRoot: URL) -> String {
+    /// 不是 `private`：`FigureCropMigration`（PsychQuant/pdf-to-latex-swift#222）重用同一份重建規則，
+    /// 遷移改寫 tex/page-NNNN.tex 之後也要用它重建 accumulated.tex，不重寫一份。
+    ///
+    /// `pageNumbers` 裡任何一頁讀不到就整個 throw，不會靜默跳過那一頁、產出一份缺頁卻看起來完整
+    /// 的總文件（協調者加審的第四輪 Codex 審查：`migrateFigureCrops` 的 `allPages` 來自目錄列舉，
+    /// 列舉當下檔案存在，不保證讀取當下仍然存在或可讀——若靜默跳過，寫出來的
+    /// `accumulated.tex` 會比列舉到的頁面還少，呼叫端毫無所覺）。`transcribe()` 呼叫這個函式時，
+    /// `pageNumbers` 裡的每一頁本來就已經被 `ensurePlaceholders` 保證有檔案（真正轉寫的內容或
+    /// 佔位檔），正常流程下不會觸發這個 throw；會觸發代表檔案在兩次呼叫之間被外部刪除或权限
+    /// 出了問題，這種情況下讓呼叫端知道，好過安靜生出一份缺頁的文件。
+    func rebuildAccumulated(pageNumbers: [Int], texDir: URL, projectRoot: URL) throws -> String {
         var body = ""
         for page in pageNumbers {
             let texURL = texDir.appendingPathComponent(String(format: "page-%04d.tex", page))
-            if let content = try? String(contentsOf: texURL, encoding: .utf8) {
-                // per-page 檔案可能已自帶 header，直接串接即可
-                if content.hasPrefix("%% ===") {
-                    body += "\n" + content + "\n"
-                } else {
-                    body += "\n%% === Page \(page) ===\n" + content + "\n"
-                }
+            let content = try String(contentsOf: texURL, encoding: .utf8)
+            // per-page 檔案可能已自帶 header，直接串接即可
+            if content.hasPrefix("%% ===") {
+                body += "\n" + content + "\n"
+            } else {
+                body += "\n%% === Page \(page) ===\n" + content + "\n"
             }
         }
 
@@ -376,27 +399,131 @@ public struct PageTranscriber: Sendable {
         }
     }
 
-    // MARK: - Figure Cropping
+    // MARK: - Figure Post-processing (PsychQuant/macdoc#208, #209)
 
-    private func cropFigure(figure: FigureRegion, pageImagePath: String, figuresDir: URL) {
-        do {
-            let pageImage = try CGImageHelper.load(from: URL(fileURLWithPath: pageImagePath))
-            let imgW = Double(pageImage.width)
-            let imgH = Double(pageImage.height)
+    /// 一頁的後處理結果。
+    struct PagePostProcessResult {
+        /// 要寫進 `tex/page-NNNN.tex` 的 LaTeX。
+        let latex: String
+        /// 每個 `\includegraphics{figures/...}` 的處理結果（與 normalize 的回報同一型別）。
+        let figureReport: FigureWidthReport
+        /// 裁切時的問題（id 不安全、同頁撞名、裁切失敗），給人看的訊息。
+        let notes: [String]
+    }
 
-            let cropRect = CGRect(
-                x: figure.bbox[0] * imgW,
-                y: figure.bbox[1] * imgH,
-                width: figure.bbox[2] * imgW,
-                height: figure.bbox[3] * imgH
-            )
+    /// 依給定的頁面清單找出某一頁的頁面圖路徑，供裁切 figure 用（PsychQuant/macdoc#221）。
+    ///
+    /// 直接以 `PageRecord.number` 在 `pages` 裡查，不是用字串比對找。找不到（`pages` 裡沒有這個
+    /// 頁碼，或這一頁還沒渲染過、`renderedImagePath` 是 nil）時回傳 nil；呼叫端（`cropFigures`）
+    /// 在 `pageImagePath` 為 nil 時本來就會記一筆 note、不裁切、引用維持原樣（與 #208 對裁切失敗
+    /// 的處理一致），這裡不需要另外處理。
+    ///
+    /// `pages` 給整份 manifest 還是限制在某個子集，由呼叫端決定——這個函式本身不知道、也不管
+    /// 「批次」是什麼。兩個呼叫端的選擇不同（PsychQuant/macdoc#221 第二輪審查釐清）：
+    /// - `transcribe()` 傳 `batchRestrictedPageRecords(...)`：AI 回傳的頁碼如果不在**這一批**送
+    ///   給 AI 的頁碼裡，就算 manifest 裡剛好有那一頁的渲染圖，這批回應的 bbox 也不是分析那張圖
+    ///   得出的，不可信任、不能裁——找不到就是找不到，不會退而求其次去查其他頁。
+    /// - `migrateFigureCrops`（不呼叫 AI 的遷移入口）傳整份 `project.manifest.pages`：它沒有
+    ///   「批次」這個概念，bbox 來自 `responses/*.json` 裡已經跟頁碼綁定的舊資料，查整份 manifest
+    ///   是正確且必要的。
+    static func resolvedPageImagePath(forPage page: Int, in pages: [PageRecord]) -> String? {
+        pages.first(where: { $0.number == page })?.renderedImagePath
+    }
 
-            guard let cropped = pageImage.cropping(to: cropRect) else { return }
-            let outputURL = figuresDir.appendingPathComponent("\(figure.id).png")
-            try CGImageHelper.writePNG(cropped, to: outputURL)
-        } catch {
-            print("裁切 figure \(figure.id) 失敗: \(error.localizedDescription)")
+    /// 把 `manifestPages` 限制在 `batchPages` 這個子集——`transcribe()` 專用，見
+    /// `resolvedPageImagePath` 文件裡「兩個呼叫端的選擇不同」。抽成獨立函式是因為 `transcribe()`
+    /// 本身呼叫真正的 AI CLI，無法單元測試；這個限制邏輯本身可以獨立測試批次外頁碼確實被排除。
+    static func batchRestrictedPageRecords(_ manifestPages: [PageRecord], batchPages: [Int]) -> [PageRecord] {
+        manifestPages.filter { batchPages.contains($0.number) }
+    }
+
+    /// 一頁 AI 回應的後處理（不呼叫 AI，可單獨測試）：
+    /// 1. 每個 figure 裁切到 `FigureAssetPath.cropped(page:id:)`（帶頁碼、小寫，兩頁同 id 不會互相
+    ///    覆蓋）；
+    /// 2. 以 `LaTeXNormalizer.applyFigureWidths(toTranscribedPage:…)` 把 LaTeX 的路徑改寫成**這次
+    ///    實際寫出**的裁切檔、補上寬度——與 normalize 同一份規則，normalize 之後只會看到已帶尺寸的
+    ///    呼叫。裁切失敗的圖，引用原樣保留（不改指向不存在的檔）。
+    ///
+    /// 不裁切（並記入 `notes`）的情況（封閉列舉）：id 不安全（`FigureAssetPath.isSafeID`）；
+    /// bbox 不是 4 個數值；同一頁已有另一個 figure 對應到同一個裁切檔（只裁第一個；bbox 不同時
+    /// 記一筆，寬度會回報 `ambiguousFigure`）；沒有頁面圖；讀圖、裁切或寫檔失敗。
+    ///
+    /// bbox 有 4 個數值但不合法（`LaTeXNormalizer.isValidNormalizedBBox` 不成立，最常見的是略超出
+    /// 頁面）時仍裁切與頁面相交的部分（與先前行為相同，避免缺圖），另記一筆 note；沒有交集時
+    /// 裁切失敗，照上面的規則回報。寬度回報 `invalidBoundingBox`（已有明確尺寸者仍是
+    /// `explicitSizePreserved`）。
+    static func postProcessPage(
+        _ pageResult: PageResult, pageImagePath: String?, pageWidth: Double?, projectRoot: URL
+    ) -> PagePostProcessResult {
+        let crops = cropFigures(of: pageResult, pageImagePath: pageImagePath, projectRoot: projectRoot)
+        let report = LaTeXNormalizer.applyFigureWidths(
+            toTranscribedPage: pageResult.latex, page: pageResult.page, figures: pageResult.figures,
+            pageWidth: pageWidth, croppedFiles: crops.written, projectDir: projectRoot
+        )
+        return PagePostProcessResult(latex: report.result, figureReport: report, notes: crops.notes)
+    }
+
+    /// 回傳給人看的訊息，以及這次實際寫出的裁切檔（專案相對路徑）。
+    private static func cropFigures(
+        of pageResult: PageResult, pageImagePath: String?, projectRoot: URL
+    ) -> (notes: [String], written: Set<String>) {
+        let page = pageResult.page
+        var notes: [String] = []
+        var written: Set<String> = []
+        var cropped: [String: [Double]] = [:]
+        for figure in pageResult.figures {
+            guard let path = FigureAssetPath.cropped(page: page, id: figure.id) else {
+                notes.append("第 \(page) 頁 figure id「\(figure.id)」不是安全的檔名（只允許英數字、-、_、.），未裁切")
+                continue
+            }
+            guard figure.bbox.count == 4 else {
+                notes.append("第 \(page) 頁 \(path) 的 bbox 不是 4 個數值 \(figure.bbox)，未裁切")
+                continue
+            }
+            if let first = cropped[path] {
+                if first != figure.bbox {
+                    notes.append("第 \(page) 頁有多個 figure 對應到 \(path)（bbox \(first) 與 \(figure.bbox)），只裁切第一個")
+                }
+                continue
+            }
+            cropped[path] = figure.bbox
+            guard let pageImagePath else {
+                notes.append("找不到第 \(page) 頁的頁面圖，未裁切 \(path)")
+                continue
+            }
+            do {
+                try cropFigure(
+                    bbox: figure.bbox, pageImagePath: pageImagePath,
+                    to: projectRoot.appendingPathComponent(path)
+                )
+                written.insert(path)
+                if !LaTeXNormalizer.isValidNormalizedBBox(figure.bbox) {
+                    // 仍保留與頁面相交的部分：不裁的話文件會因缺圖而無法編譯。
+                    notes.append("第 \(page) 頁 \(path) 的 bbox \(figure.bbox) 不是合法的頁面範圍（需 x、y ≥ 0，w、h > 0，且不超出頁面），只裁切與頁面相交的部分（圖可能被截斷或不正確），寬度不自動補上")
+                }
+            } catch {
+                notes.append("裁切 \(path) 失敗: \(error.localizedDescription)")
+            }
         }
+        return (notes, written)
+    }
+
+    private static func cropFigure(bbox: [Double], pageImagePath: String, to outputURL: URL) throws {
+        let pageImage = try CGImageHelper.load(from: URL(fileURLWithPath: pageImagePath))
+        let imgW = Double(pageImage.width)
+        let imgH = Double(pageImage.height)
+
+        let cropRect = CGRect(
+            x: bbox[0] * imgW,
+            y: bbox[1] * imgH,
+            width: bbox[2] * imgW,
+            height: bbox[3] * imgH
+        )
+
+        guard let cropped = pageImage.cropping(to: cropRect) else {
+            throw PDFToLaTeXError.validation("bbox \(bbox) 與頁面圖沒有交集")
+        }
+        try CGImageHelper.writePNG(cropped, to: outputURL)
     }
 
     // MARK: - Schema
