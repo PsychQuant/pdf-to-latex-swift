@@ -25,6 +25,8 @@ public struct PDFComparisonReport: Codable, Sendable {
     public let drillDown: [ChapterDrillDown]
     /// Page sizes of both documents (absent in reports saved before 0.6.0).
     public let pageGeometry: PageGeometryComparison?
+    /// Numbered formulas of both documents; absent unless asked for.
+    public let formulas: FormulaCorrespondence?
 }
 
 /// 單章比較結果。
@@ -85,10 +87,12 @@ public struct PDFComparator: Sendable {
     public init() {}
 
     /// 比較兩份 PDF，輸出報告到 console 並可選存成 JSON。
+    /// `checksFormulas` 另外核對有編號的公式；有 `outputDir` 時輸出並排圖供人確認。
     public func compare(
         originalURL: URL,
         reproducedURL: URL,
-        outputDir: URL? = nil
+        outputDir: URL? = nil,
+        checksFormulas: Bool = false
     ) throws -> PDFComparisonReport {
         guard let docOrig = PDFDocument(url: originalURL) else {
             throw ComparisonError.cannotOpen(originalURL.path)
@@ -446,6 +450,16 @@ public struct PDFComparator: Sendable {
         printHeader("PAGE GEOMETRY")
         geometry.printReport()
 
+        // ─── Formulas ─────────────────────────────────────
+        var formulas: FormulaCorrespondence?
+        if checksFormulas {
+            printHeader("FORMULAS")
+            let found = try FormulaCorrespondence.compare(
+                original: docOrig, reproduced: docRepr, reportDirectory: outputDir)
+            found.reportLines().forEach { print($0) }
+            formulas = found
+        }
+
         // Build report
         let report = PDFComparisonReport(
             originalPath: originalURL.path,
@@ -466,7 +480,8 @@ public struct PDFComparator: Sendable {
             averageSimilarity: round4(avgSim),
             typography: typoComparison,
             drillDown: drillDownResults,
-            pageGeometry: geometry
+            pageGeometry: geometry,
+            formulas: formulas
         )
 
         // Save JSON
