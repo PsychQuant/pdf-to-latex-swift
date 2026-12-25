@@ -44,6 +44,7 @@ public struct CompileReport: Codable, Sendable {
 /// pdflatex 編譯檢查設定。
 public struct TexCompileOptions: Sendable, Equatable {
     public let pdflatexCommand: String
+    /// 一次編譯最多等幾秒，超過就結束 pdflatex 並回報 `.timeout`。`.infinity` 或 NaN 表示不設時限。
     public let timeoutSeconds: TimeInterval
 
     public init(pdflatexCommand: String = "pdflatex", timeoutSeconds: TimeInterval = 120) {
@@ -163,15 +164,25 @@ public struct TexCompileChecker: Sendable {
             filename,
         ]
 
-        let stdoutPipe = Pipe()
-        let stderrPipe = Pipe()
-        process.standardOutput = stdoutPipe
-        process.standardError = stderrPipe
+        // 輸出寫進暫存檔，不用 pipe：pipe 沒有人讀時約 64 KB 就滿，pdflatex 會卡在寫入，
+        // 被誤判成逾時；逾時後留下的子行程也會讓讀到 EOF 的動作一直等。
+        let outputURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tex-compile-\(UUID().uuidString).out")
+        try Data().write(to: outputURL)
+        defer { try? FileManager.default.removeItem(at: outputURL) }
+        let output = try FileHandle(forWritingTo: outputURL)
+        defer { try? output.close() }
+        process.standardOutput = output
+        process.standardError = output
         let nullInput = FileHandle(forReadingAtPath: "/dev/null")
         process.standardInput = nullInput
 
+        // 先掛上再啟動：很快就結束的指令，啟動後才掛會漏掉通知，被當成逾時。
+        let exited = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in exited.signal() }
+
         try process.run()
-        let timedOut = waitForExitOrTerminate(process)
+        let timedOut = waitForExitOrTerminate(process, exited: exited)
         nullInput?.closeFile()
 
         // 讀取 .log 檔（比 stdout 更完整）
@@ -183,15 +194,7 @@ public struct TexCompileChecker: Sendable {
         if FileManager.default.fileExists(atPath: logURL.path) {
             logContent = (try? String(contentsOf: logURL, encoding: .utf8)) ?? ""
         } else {
-            let stdout = String(
-                data: stdoutPipe.fileHandleForReading.readDataToEndOfFile(),
-                encoding: .utf8
-            ) ?? ""
-            let stderr = String(
-                data: stderrPipe.fileHandleForReading.readDataToEndOfFile(),
-                encoding: .utf8
-            ) ?? ""
-            logContent = ([stdout, stderr].filter { !$0.isEmpty }).joined(separator: "\n")
+            logContent = String(decoding: (try? Data(contentsOf: outputURL)) ?? Data(), as: UTF8.self)
         }
 
         var errors = Self.parseLog(logContent)
@@ -243,26 +246,25 @@ public struct TexCompileChecker: Sendable {
         return .other
     }
 
-    private func waitForExitOrTerminate(_ process: Process) -> Bool {
-        let timeoutMilliseconds = max(1, Int(options.timeoutSeconds * 1000))
-        let semaphore = DispatchSemaphore(value: 0)
-        process.terminationHandler = { _ in
-            semaphore.signal()
+    /// 等 pdflatex 結束；超過時限就結束它。回傳是否逾時。
+    private func waitForExitOrTerminate(_ process: Process, exited: DispatchSemaphore) -> Bool {
+        // 上限一年：DispatchTime 裝不下的秒數也不會溢位。
+        let limit = options.timeoutSeconds
+        let deadline: DispatchTime = limit.isFinite
+            ? .now() + min(max(limit, 0.001), 365 * 24 * 60 * 60)
+            : .distantFuture
+        guard exited.wait(timeout: deadline) == .timedOut else {
+            process.waitUntilExit()
+            return false
         }
 
-        let waitResult = semaphore.wait(timeout: .now() + .milliseconds(timeoutMilliseconds))
-        let timedOut = waitResult == .timedOut
-
-        if timedOut {
-            process.terminate()
-            if semaphore.wait(timeout: .now() + .seconds(2)) == .timedOut {
-                kill(process.processIdentifier, SIGKILL)
-            }
+        process.terminate()
+        if exited.wait(timeout: .now() + 2) == .timedOut {
+            kill(process.processIdentifier, SIGKILL)
+            _ = exited.wait(timeout: .now() + 0.5)
         }
-
-        process.waitUntilExit()
-        process.terminationHandler = nil
-        return timedOut
+        // 不呼叫 waitUntilExit()：pdflatex 留下的子行程可能讓它一直等，時限就沒有意義了。
+        return true
     }
 
     /// 從 log 行解析行號 (l.NNN 格式)。
