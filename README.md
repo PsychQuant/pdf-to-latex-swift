@@ -162,19 +162,19 @@ project/
 
 ## PHASE 2 MODULES
 
-| Module | Lines | Purpose |
-|--------|-------|---------|
-| LaTeXNormalizer | 1,970 | Symbol normalization, cross-page dedup, document class fix |
-| PDFComparator | 879 | Compare original vs reconstructed PDF (text layer, typography, page geometry) |
-| PageGeometryComparison | 89 | Page sizes of both PDFs grouped and classified against exact A4 (via pdf-visual-diff-swift); paired pages whose sizes differ |
-| PDFStructureScanner | 793 | Auto-detect chapter structure |
-| PDFContentExtractor | 556 | PDF text extraction |
-| PDFMetadataExtractor | 543 | Typography metadata (fonts, margins, paper size) |
-| PDFSourceDetector | ~250 | Source format detection (latex/word/scanned) |
-| PageTranscriber | 454 | AI transcription orchestrator |
-| Consolidator | 259 | Phase 2 orchestrator |
-| LaTeXEnvChecker | 122 | `\begin`/`\end` pair validation and repair |
-| TexCompileChecker | 221 | pdflatex error log parser |
+| Module | Purpose |
+|--------|---------|
+| LaTeXNormalizer | Symbol normalization, cross-page dedup, document class fix |
+| PDFComparator | Compare original vs reconstructed PDF (text layer, typography, page geometry) |
+| PageGeometryComparison | Page sizes of both PDFs grouped and classified against exact A4 (via pdf-visual-diff-swift); paired pages whose sizes differ |
+| PDFStructureScanner | Auto-detect chapter structure |
+| PDFContentExtractor | PDF text extraction |
+| PDFMetadataExtractor | Typography metadata (fonts, margins, paper size) |
+| PDFSourceDetector | Source format detection (latex/word/scanned) |
+| PageTranscriber | AI transcription orchestrator |
+| Consolidator | Phase 2 orchestrator |
+| LaTeXEnvChecker | `\begin`/`\end` pair validation and repair |
+| TexCompileChecker | pdflatex error log parser |
 
 ## ARCHITECTURE
 
