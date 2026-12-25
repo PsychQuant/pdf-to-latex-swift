@@ -22,7 +22,7 @@ struct EquationNumbersTests {
     }
 
     @Test("other line ends are not equation numbers", arguments: [
-        "", "x = y", "f(3)", "(3) x", "see (3).", "Smith (2020)", "Smith (2020a)", "(2010-2015)", "(1234.5)", "n (10000)", "0.35 (0.12)", "sec.(3)", "(3),", "(a)", "(iv)", "(n = 3)", "(3", "( 3 )", "()",
+        "", "x = y", "f(3)", "(3) x", "see (3).", "Smith (2020)", "Smith (2020a)", "(2010-2015)", "(1234.5)", "n (10000)", "0.35 (0.12)", "sec.(3)", "(3),", "SS / (N−1)", "(1−2)", "(a)", "(iv)", "(n = 3)", "(3", "( 3 )", "()",
     ])
     func notNumbers(text: String) {
         #expect(EquationNumbers.number(endingLine: text) == nil)

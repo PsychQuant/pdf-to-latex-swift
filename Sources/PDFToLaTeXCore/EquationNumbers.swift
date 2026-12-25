@@ -31,14 +31,15 @@ enum EquationNumbers {
     /// The number in parentheses that is the last word of `text`. Not counted:
     /// any part of four digits or more, which is a year or a quantity
     /// (`2020a`, `2010-2015`), and a number that starts with 0, which is a
-    /// decimal such as a standard error (`0.12`).
+    /// decimal such as a standard error (`0.12`). A minus sign (U+2212) is
+    /// arithmetic, `SS / (N−1)`; typed as a hyphen it cannot be told apart.
     static func number(endingLine text: String) -> String? {
         guard let last = text.split(whereSeparator: \.isWhitespace).last else { return nil }
         // Full-width ASCII variants, （３）, sit 0xFEE0 above the plain ones.
         var word = String(String.UnicodeScalarView(last.unicodeScalars.map { scalar in
             (0xFF01...0xFF5E).contains(scalar.value) ? Unicode.Scalar(scalar.value - 0xFEE0)! : scalar
         }))
-        for (variant, plain) in ["–": "-", "−": "-", "′": "'", "’": "'"] {
+        for (variant, plain) in ["–": "-", "′": "'", "’": "'"] {
             word = word.replacingOccurrences(of: variant, with: plain)
         }
         guard let match = word.range(of: ending, options: .regularExpression),
