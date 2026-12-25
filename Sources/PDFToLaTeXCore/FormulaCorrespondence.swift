@@ -15,6 +15,13 @@ extension FormulaCorrespondence {
                                            reproduced: linesB, reproducedPageCount: reproduced.pageCount)
         guard let reportDirectory else { return result }
 
+        // Images of an earlier run would look like part of this one.
+        let folder = reportDirectory.appendingPathComponent("formulas")
+        for name in (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
+        where name.hasPrefix("formula-") && name.hasSuffix(".png") {
+            try FileManager.default.removeItem(at: folder.appendingPathComponent(name))
+        }
+
         let a = EquationNumbers.candidates(in: linesA), b = EquationNumbers.candidates(in: linesB)
         for index in result.entries.indices where result.entries[index].outcome == .awaitingConfirmation {
             let number = result.entries[index].number

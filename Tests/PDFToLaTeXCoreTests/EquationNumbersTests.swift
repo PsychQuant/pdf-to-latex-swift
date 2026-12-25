@@ -15,14 +15,14 @@ struct EquationNumbersTests {
 
     @Test("the last word of a line is a number in parentheses", arguments: [
         ("x = y (3)", "3"), ("(2.14)", "2.14"), ("a\t(A.1)\n", "A.1"), ("b (5a)", "5a"), ("c （2–3）", "2-3"),
-        ("d (S1)", "S1"), ("e (4′)", "4'"), ("f (1.2.3)", "1.2.3"),
+        ("d (S1)", "S1"), ("（３）", "3"), ("a = b……(3)", "3"), ("⋯(4)", "4"), ("c....(5)", "5"), ("(A-1)", "A-1"), ("(IV.2)", "IV.2"), ("e (4′)", "4'"), ("f (1.2.3)", "1.2.3"),
     ])
     func numbers(text: String, number: String) {
         #expect(EquationNumbers.number(endingLine: text) == number)
     }
 
     @Test("other line ends are not equation numbers", arguments: [
-        "", "x = y", "f(3)", "(3) x", "see (3).", "Smith (2020)", "n (10000)", "(a)", "(iv)", "(n = 3)", "(3", "( 3 )", "()",
+        "", "x = y", "f(3)", "(3) x", "see (3).", "Smith (2020)", "Smith (2020a)", "(2010-2015)", "(1234.5)", "n (10000)", "0.35 (0.12)", "sec.(3)", "(3),", "(a)", "(iv)", "(n = 3)", "(3", "( 3 )", "()",
     ])
     func notNumbers(text: String) {
         #expect(EquationNumbers.number(endingLine: text) == nil)
@@ -66,7 +66,7 @@ struct EquationNumbersTests {
         let partly = Self.match([Self.line("a (1)", page: 2)], [Self.line("a (1)"), Self.line("b", page: 2)], pages: 2)
         #expect(partly.isDecidable)
         #expect(partly.originalPagesWithoutText == [1])
-        #expect(partly.reportLines().contains("  原始 PDF 有些頁沒有文字層，沒有檢查：第 1 頁"))
+        #expect(partly.reportLines().contains("  原始 PDF 有些頁沒有文字，沒有檢查；「多出」的公式可能就在這些頁：第 1 頁"))
     }
 
     @Test("the report never says that a formula is equal or passed, and says what it did not check")
@@ -77,7 +77,7 @@ struct EquationNumbersTests {
             "  多出（只在重製 PDF）：0",
             "  無法判定（同一個編號不只一處）：0",
             "  待人工確認（兩份各有一處）：1", "    (1)  原始第 1 頁，重製第 1 頁",
-            "  只核對編號與位置，不判斷公式內容是否相同；沒有編號的公式沒有檢查",
+            "  只核對編號與位置，不判斷公式內容是否相同；沒有編號或編號格式認不得的公式沒有檢查",
         ])
     }
 

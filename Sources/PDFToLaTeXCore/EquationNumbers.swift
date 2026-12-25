@@ -23,26 +23,39 @@ enum EquationNumbers {
         lines.compactMap { line in number(endingLine: line.text).map { Candidate(number: $0, line: line) } }
     }
 
-    private static let pattern = #"^(?:[A-Z]\.?)?[0-9]+(?:[.\-][0-9]+)*[a-z]?'*$"#
+    /// A letter or Roman numeral for the appendix or chapter, then numbers.
+    private static let pattern = #"^(?:[A-Z][.\-]?|[IVX]+[.\-])?[0-9]+(?:[.\-][0-9]+)*[a-z]?'*$"#
+    /// The parentheses stand alone or after dot leaders; `f(3)` is a function.
+    private static let ending = #"(?:^|[…⋯‥]|\.{2,}|·{2,})\(([^()]*)\)$"#
 
-    /// The number in parentheses that is the last word of `text`. A plain
-    /// number of four digits or more is a year or a quantity, not a number.
+    /// The number in parentheses that is the last word of `text`. Not counted:
+    /// any part of four digits or more, which is a year or a quantity
+    /// (`2020a`, `2010-2015`), and a number that starts with 0, which is a
+    /// decimal such as a standard error (`0.12`).
     static func number(endingLine text: String) -> String? {
-        guard var word = text.split(whereSeparator: \.isWhitespace).last.map(String.init) else { return nil }
-        for (variant, plain) in ["（": "(", "）": ")", "–": "-", "−": "-", "′": "'", "’": "'"] {
+        guard let last = text.split(whereSeparator: \.isWhitespace).last else { return nil }
+        // Full-width ASCII variants, （３）, sit 0xFEE0 above the plain ones.
+        var word = String(String.UnicodeScalarView(last.unicodeScalars.map { scalar in
+            (0xFF01...0xFF5E).contains(scalar.value) ? Unicode.Scalar(scalar.value - 0xFEE0)! : scalar
+        }))
+        for (variant, plain) in ["–": "-", "−": "-", "′": "'", "’": "'"] {
             word = word.replacingOccurrences(of: variant, with: plain)
         }
-        guard word.hasPrefix("("), word.hasSuffix(")") else { return nil }
-        let number = String(word.dropFirst().dropLast())
-        guard number.range(of: pattern, options: .regularExpression) != nil else { return nil }
-        return number.count >= 4 && number.allSatisfy(\.isNumber) ? nil : number
+        guard let match = word.range(of: ending, options: .regularExpression),
+              let open = word[match].lastIndex(of: "(") else { return nil }
+        let number = String(word[word.index(after: open)...].dropLast())
+        guard number.range(of: pattern, options: .regularExpression) != nil,
+              !number.hasPrefix("0"),
+              number.range(of: "[0-9]{4}", options: .regularExpression) == nil else { return nil }
+        return number
     }
 
     /// The part of the page that shows the formula: the full width, from the
     /// nearest other numbered line above to the nearest below. The formula's
     /// own outline is not known, and stopping at the next text line would cut
     /// a fraction or a matrix. Lines beside this one (another column) do not
-    /// bound it.
+    /// bound it. A row of the formula itself that ends like a number, `… (2)`,
+    /// does cut the strip: it cannot be told from a neighbouring formula.
     static func strip(around candidate: Candidate, among all: [Candidate], pageSize: CGSize) -> CGRect {
         let own = candidate.line.bounds
         var bottom: CGFloat = 0, top = pageSize.height
@@ -73,12 +86,13 @@ enum EquationNumbers {
 ///
 /// It never says that a formula is equal or passed: a number found once in each
 /// PDF awaits a person's look, and one found several times is undecided.
-/// Formulas without a number are not covered.
+/// Formulas without a number, or with one that `EquationNumbers` does not
+/// recognise (on the left, for example), are not covered.
 public struct FormulaCorrespondence: Codable, Equatable, Sendable {
     public enum Outcome: String, Codable, Sendable {
-        /// Only in the original.
+        /// Only in the original's text layer.
         case missing
-        /// Only in the reproduction.
+        /// Only in the reproduction's text layer.
         case extra
         /// Once in each.
         case awaitingConfirmation
@@ -174,10 +188,11 @@ public struct FormulaCorrespondence: Codable, Equatable, Sendable {
         if !outOfOrder.isEmpty {
             lines.append("  前後順序不同：" + outOfOrder.map { "(\($0))" }.joined(separator: "、"))
         }
-        for (title, missing) in [("原始", originalPagesWithoutText), ("重製", reproducedPagesWithoutText)] where !missing.isEmpty {
-            lines.append("  \(title) PDF 有些頁沒有文字層，沒有檢查：\(pages(missing))")
+        for (title, consequence, missing) in [("原始", "「多出」", originalPagesWithoutText),
+                                              ("重製", "「缺少」", reproducedPagesWithoutText)] where !missing.isEmpty {
+            lines.append("  \(title) PDF 有些頁沒有文字，沒有檢查；\(consequence)的公式可能就在這些頁：\(pages(missing))")
         }
-        lines.append("  只核對編號與位置，不判斷公式內容是否相同；沒有編號的公式沒有檢查")
+        lines.append("  只核對編號與位置，不判斷公式內容是否相同；沒有編號或編號格式認不得的公式沒有檢查")
         return lines
     }
 }

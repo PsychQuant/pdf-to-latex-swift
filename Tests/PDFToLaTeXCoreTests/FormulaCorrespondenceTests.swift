@@ -64,16 +64,46 @@ struct FormulaCorrespondenceTests {
         #expect(!result.isDecidable)
     }
 
-    @Test("every rotation finds the line where the page shows it", arguments: [0, 90, 180, 270])
-    func rotatedPage(rotation: Int) throws {
+    @Test("numbers of two columns at the same height are both found, each in its column")
+    func twoColumns() throws {
+        // Body text on both sides, so the page reads as two columns.
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("formulas-\(UUID().uuidString).pdf")
+        let consumer = try #require(CGDataConsumer(url: url as CFURL))
+        let context = try #require(CGContext(consumer: consumer, mediaBox: nil, nil))
+        let font = CTFontCreateWithName("Helvetica" as CFString, 10, nil)
+        var box = CGRect(origin: .zero, size: Self.pageSize)
+        context.beginPage(mediaBox: &box)
+        for (left, name, number) in [(CGFloat(50), "left", "(1)"), (320, "right", "(2)")] {
+            var texts = (0..<8).map { ("The \(name) column has text on this line \($0) too", left, 700 - CGFloat($0) * 14) }
+            texts += [("x = y", left + 60, 560), (number, left + 225, 560)]
+            texts += (0..<8).map { ("More of the \(name) column follows on line \($0)", left, 530 - CGFloat($0) * 14) }
+            for (text, x, y) in texts {
+                context.textPosition = CGPoint(x: x, y: y)
+                CTLineDraw(CTLineCreateWithAttributedString(NSAttributedString(
+                    string: text, attributes: [NSAttributedString.Key(kCTFontAttributeName as String): font])), context)
+            }
+        }
+        context.endPage()
+        context.closePDF()
+        let document = try #require(PDFDocument(url: url))
+        let lines = FormulaCorrespondence.lines(of: document)
+        #expect(EquationNumbers.candidates(in: lines).map(\.number) == ["1", "2"], "\(lines.map(\.text))")
+    }
+
+    @Test("every rotation finds the line where the page shows it", arguments: [0, 90, 180, 270], [CGPoint.zero, CGPoint(x: 100, y: 50)])
+    func rotatedPage(rotation: Int, cropOrigin: CGPoint) throws {
         let document = try Self.open([[("x = y", "(1)", 600)]])
         let page = try #require(document.page(at: 0))
         page.rotation = rotation
+        // Cropped at the left and bottom only, so the box does not start at the origin.
+        let crop = CGRect(x: cropOrigin.x, y: cropOrigin.y,
+                          width: Self.pageSize.width - cropOrigin.x, height: Self.pageSize.height - cropOrigin.y)
+        page.setBounds(crop, for: .cropBox)
         let line = try #require(EquationNumbers.candidates(in: FormulaCorrespondence.lines(of: document)).first).line
         // Where the page draws its ink must be where the line is said to be.
         let isSideways = rotation % 180 == 90
-        let width = Int(isSideways ? Self.pageSize.height : Self.pageSize.width)
-        let height = Int(isSideways ? Self.pageSize.width : Self.pageSize.height)
+        let width = Int(isSideways ? crop.height : crop.width)
+        let height = Int(isSideways ? crop.width : crop.height)
         let ink = try Self.ink(width: width, height: height) { page.draw(with: .cropBox, to: $0) }
         #expect(ink.intersects(line.bounds), "ink \(ink), line \(line.bounds)")
     }
@@ -84,7 +114,13 @@ struct FormulaCorrespondenceTests {
         defer { try? FileManager.default.removeItem(at: directory) }
         let original = try Self.open([[("x = y", "(1)", 600), ("u = v", "(2')", 400)]])
         let reproduced = try Self.open([[("x = y", "(1)", 700)], [("u = v", "(2')", 100)]])
+        // An image left by an earlier run goes, anything else in the folder stays.
+        let folder = directory.appendingPathComponent("formulas")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        for name in ["formula-9.png", "notes.txt"] { try Data().write(to: folder.appendingPathComponent(name)) }
         let result = try FormulaCorrespondence.compare(original: original, reproduced: reproduced, reportDirectory: directory)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path).sorted()
+            == ["formula-1.png", "formula-2-prime.png", "notes.txt"])
         #expect(result.entries.map(\.image) == ["formulas/formula-1.png", "formulas/formula-2-prime.png"])
 
         for entry in result.entries {
