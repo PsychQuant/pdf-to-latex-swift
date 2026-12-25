@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 /// 編譯錯誤分類。
 public enum CompileErrorCategory: String, Codable, Sendable, Equatable {
@@ -6,6 +7,7 @@ public enum CompileErrorCategory: String, Codable, Sendable, Equatable {
     case missingMath = "missing_math"
     case missingBrace = "missing_brace"
     case environment = "environment"
+    case timeout
     case other
 }
 
@@ -39,9 +41,25 @@ public struct CompileReport: Codable, Sendable {
     }
 }
 
+/// pdflatex 編譯檢查設定。
+public struct TexCompileOptions: Sendable, Equatable {
+    public let pdflatexCommand: String
+    /// 一次編譯最多等幾秒，超過就結束 pdflatex 並回報 `.timeout`。`.infinity` 或 NaN 表示不設時限。
+    public let timeoutSeconds: TimeInterval
+
+    public init(pdflatexCommand: String = "pdflatex", timeoutSeconds: TimeInterval = 120) {
+        self.pdflatexCommand = pdflatexCommand
+        self.timeoutSeconds = timeoutSeconds
+    }
+}
+
 /// 解析 pdflatex 編譯 log，產生結構化錯誤報告。
 public struct TexCompileChecker: Sendable {
-    public init() {}
+    public let options: TexCompileOptions
+
+    public init(options: TexCompileOptions = TexCompileOptions()) {
+        self.options = options
+    }
 
     // MARK: - Parse Log
 
@@ -140,19 +158,32 @@ public struct TexCompileChecker: Sendable {
         process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
         process.currentDirectoryURL = dir
         process.arguments = [
-            "pdflatex",
-            "-interaction=nonstopmode",
+            options.pdflatexCommand,
+            "-interaction=batchmode",
             "-file-line-error",
             filename,
         ]
 
-        let stdoutPipe = Pipe()
-        let stderrPipe = Pipe()
-        process.standardOutput = stdoutPipe
-        process.standardError = stderrPipe
+        // 輸出寫進暫存檔，不用 pipe：pipe 沒有人讀時約 64 KB 就滿，pdflatex 會卡在寫入，
+        // 被誤判成逾時；逾時後留下的子行程也會讓讀到 EOF 的動作一直等。
+        let outputURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tex-compile-\(UUID().uuidString).out")
+        try Data().write(to: outputURL)
+        defer { try? FileManager.default.removeItem(at: outputURL) }
+        let output = try FileHandle(forWritingTo: outputURL)
+        defer { try? output.close() }
+        process.standardOutput = output
+        process.standardError = output
+        let nullInput = FileHandle(forReadingAtPath: "/dev/null")
+        process.standardInput = nullInput
+
+        // 先掛上再啟動：很快就結束的指令，啟動後才掛會漏掉通知，被當成逾時。
+        let exited = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in exited.signal() }
 
         try process.run()
-        process.waitUntilExit()
+        let timedOut = waitForExitOrTerminate(process, exited: exited)
+        nullInput?.closeFile()
 
         // 讀取 .log 檔（比 stdout 更完整）
         let logURL = dir.appendingPathComponent(
@@ -163,20 +194,25 @@ public struct TexCompileChecker: Sendable {
         if FileManager.default.fileExists(atPath: logURL.path) {
             logContent = (try? String(contentsOf: logURL, encoding: .utf8)) ?? ""
         } else {
-            logContent = String(
-                data: stdoutPipe.fileHandleForReading.readDataToEndOfFile(),
-                encoding: .utf8
-            ) ?? ""
+            logContent = String(decoding: (try? Data(contentsOf: outputURL)) ?? Data(), as: UTF8.self)
         }
 
-        let errors = Self.parseLog(logContent)
+        var errors = Self.parseLog(logContent)
+        if timedOut {
+            errors.insert(CompileError(
+                category: .timeout,
+                line: nil,
+                message: "pdflatex timed out after \(options.timeoutSeconds) seconds",
+                rawLog: logContent
+            ), at: 0)
+        }
         let warningCount = logContent.components(separatedBy: "LaTeX Warning:").count - 1
 
         return CompileReport(
             texFile: texFileURL.path,
             errors: errors,
             warningCount: warningCount,
-            success: process.terminationStatus == 0 && errors.isEmpty
+            success: !timedOut && process.terminationStatus == 0 && errors.isEmpty
         )
     }
 
@@ -208,6 +244,27 @@ public struct TexCompileChecker: Sendable {
             return .environment
         }
         return .other
+    }
+
+    /// 等 pdflatex 結束；超過時限就結束它。回傳是否逾時。
+    private func waitForExitOrTerminate(_ process: Process, exited: DispatchSemaphore) -> Bool {
+        // 上限一年：DispatchTime 裝不下的秒數也不會溢位。
+        let limit = options.timeoutSeconds
+        let deadline: DispatchTime = limit.isFinite
+            ? .now() + min(max(limit, 0.001), 365 * 24 * 60 * 60)
+            : .distantFuture
+        guard exited.wait(timeout: deadline) == .timedOut else {
+            process.waitUntilExit()
+            return false
+        }
+
+        process.terminate()
+        if exited.wait(timeout: .now() + 2) == .timedOut {
+            kill(process.processIdentifier, SIGKILL)
+            _ = exited.wait(timeout: .now() + 0.5)
+        }
+        // 不呼叫 waitUntilExit()：pdflatex 留下的子行程可能讓它一直等，時限就沒有意義了。
+        return true
     }
 
     /// 從 log 行解析行號 (l.NNN 格式)。

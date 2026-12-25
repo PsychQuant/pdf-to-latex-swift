@@ -151,4 +151,51 @@ final class ConsolidatorTests: XCTestCase {
         let backupContent = try String(contentsOf: backupURL, encoding: .utf8)
         XCTAssertEqual(backupContent, originalContent)
     }
+    /// 用假的 pdflatex 和假的 claude 跑整個 consolidate；假的 claude 每被呼叫一次就在檔案裡記一行。
+    private func consolidateWithFakes(
+        pdflatex script: String, timeoutSeconds: TimeInterval
+    ) throws -> (result: ConsolidationResult, agentCalls: Int) {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ConsolidatorTests-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let calls = directory.appendingPathComponent("agent-calls")
+        for (name, body) in [("pdflatex", script), ("claude", "echo called >> '\(calls.path)'")] {
+            let url = directory.appendingPathComponent(name)
+            try ("#!/bin/sh\n" + body + "\n").write(to: url, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+        }
+        let texURL = directory.appendingPathComponent("main.tex")
+        try "\\documentclass{book}\n\\begin{document}\nHello\n\\end{document}\n"
+            .write(to: texURL, atomically: true, encoding: .utf8)
+
+        let path = ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin"
+        setenv("PATH", directory.path + ":" + path, 1)
+        defer { setenv("PATH", path, 1) }
+        let consolidator = Consolidator(
+            compileChecker: TexCompileChecker(options: TexCompileOptions(timeoutSeconds: timeoutSeconds))
+        )
+        let result = try consolidator.consolidate(texFileURL: texURL)
+        let log = (try? String(contentsOf: calls, encoding: .utf8)) ?? ""
+        return (result, log.split(separator: "\n").count)
+    }
+
+    func testACompileTimeoutIsReportedAndNotSentToTheAgent() throws {
+        let (result, agentCalls) = try consolidateWithFakes(pdflatex: "sleep 10", timeoutSeconds: 0.2)
+
+        XCTAssertEqual(agentCalls, 0)
+        XCTAssertFalse(result.agentInvoked)
+        XCTAssertFalse(result.success)
+        XCTAssertEqual(result.finalErrors.map(\.category), [.timeout])
+    }
+
+    func testALaTeXErrorIsStillSentToTheAgent() throws {
+        let (result, agentCalls) = try consolidateWithFakes(
+            pdflatex: "echo '! Undefined control sequence.'", timeoutSeconds: 10
+        )
+
+        XCTAssertEqual(agentCalls, 3)
+        XCTAssertEqual(result.agentIterations, 3)
+        XCTAssertEqual(result.finalErrors.map(\.category), [.undefinedCommand])
+    }
 }

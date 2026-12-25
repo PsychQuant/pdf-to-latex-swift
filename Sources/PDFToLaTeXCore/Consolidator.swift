@@ -174,7 +174,10 @@ public struct Consolidator: Sendable {
         var currentErrors = mechanical.compileErrors
         var iterations = 0
 
-        while !currentErrors.isEmpty && iterations < maxIterations {
+        // 逾時不是 .tex 裡的錯誤，agent 沒有東西可修：停下來，把逾時留在 finalErrors 回報。
+        while !currentErrors.isEmpty,
+              !currentErrors.contains(where: { $0.category == .timeout }),
+              iterations < maxIterations {
             iterations += 1
 
             let prompt = Self.buildAgentPrompt(errors: currentErrors, texFilePath: texFileURL.path)
