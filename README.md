@@ -163,7 +163,7 @@ project/
 ## PHASE 2 MODULES
 
 | Module | Purpose |
-|--------|-------|---------|
+|--------|---------|
 | LaTeXNormalizer | Symbol normalization, cross-page dedup, document class fix |
 | PDFComparator | Compare original vs reconstructed PDF (text layer, typography, page geometry) |
 | PageGeometryComparison | Page sizes of both PDFs grouped and classified against exact A4 (via pdf-visual-diff-swift); paired pages whose sizes differ |
