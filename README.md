@@ -167,6 +167,7 @@ project/
 | LaTeXNormalizer | Symbol normalization, cross-page dedup, document class fix |
 | PDFComparator | Compare original vs reconstructed PDF (text layer, typography, page geometry) |
 | PageGeometryComparison | Page sizes of both PDFs grouped and classified against exact A4 (via pdf-visual-diff-swift); paired pages whose sizes differ |
+| FormulaCorrespondence | Which numbered formulas are in both PDFs and on which page, with side-by-side images; never judges that two formulas are equal |
 | PDFStructureScanner | Auto-detect chapter structure |
 | PDFContentExtractor | PDF text extraction |
 | PDFMetadataExtractor | Typography metadata (fonts, margins, paper size) |
