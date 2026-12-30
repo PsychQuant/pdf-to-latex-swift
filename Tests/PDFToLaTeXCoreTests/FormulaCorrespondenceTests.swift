@@ -147,7 +147,9 @@ struct FormulaCorrespondenceTests {
         let report = directory.appendingPathComponent("comparison_report.json")
 
         #expect(try PDFComparator().compare(originalURL: url, reproducedURL: url, outputDir: directory).formulas == nil)
-        #expect(try !String(contentsOf: report, encoding: .utf8).contains("formulas"))
+        // The key, not the text: the report also holds the paths of the two PDFs.
+        let written = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: report)) as? [String: Any])
+        #expect(written["reproducedPath"] != nil && written["formulas"] == nil)
         #expect(try FileManager.default.contentsOfDirectory(atPath: directory.path) == ["comparison_report.json"])
 
         let found = try PDFComparator().compare(originalURL: url, reproducedURL: url, outputDir: directory, checksFormulas: true)
